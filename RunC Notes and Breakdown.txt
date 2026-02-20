@@ -1,0 +1,260 @@
+malloc_run_state: 
+		Allocates the volatile RAM required for the "wave" of activations as data flows through the model. Unlike weights, these buffers are actively written to and 			read from during every token generation.
+
+		1: Calc KV Dim Calculates size for Key/Value vectors, accounting for Multi-Query sharing. int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+
+		2	Primary Buffers	Allocates the main activation vector x and intermediate "residual branch" buffers xb and xb2.	
+			s->x = calloc(p->dim, sizeof(float))
+		3	FFN Hidden Buffers	Allocates hb and hb2 for the Feed-Forward Network, which are larger than the standard dimension to allow for "fact processing" 				expansion.	s->hb = calloc(p->hidden_dim, sizeof(float));
+		4	Attention Vectors	Reserves space for the Query (q) vector and the Attention score buffer (att).	
+			s->q = calloc(p->dim, sizeof(float));
+		5	KV Cache Setup	Allocates large blocks to store K and V vectors for every layer and every possible position in the sequence to avoid re-computation.				s->key_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
+		6	Logits Output	Allocates the final buffer that holds the raw scores for every possible word in the vocabulary.	s->logits = calloc(p->vocab_size, 				sizeof(float));
+		7       Safety Check	Ensures that the system actually had enough RAM to provide all the requested buffers; exits if any allocation returned NULL.	`if (!s->x
+
+
+
+
+free_run_state: 
+		Releases all the dynamically allocated memory back to the system once the model is done generating or the program is closing.
+		1	Free Main Buffers	Releases the primary activation vectors used for the residual stream.	
+			free(s->x);
+		2	Free FFN Buffers	Cleans up the expanded hidden dimension buffers used during Stage B.	
+			free(s->hb);
+		3	Free Attn Buffers	Releases the Query vector and the large attention score matrix.	
+			free(s->q);
+		4	Free Logits	Frees the final vocabulary output buffer.	free(s->logits);
+		5	Free KV Cache	Releases the two largest memory blocks that stored the Key/Value history.	
+			free(s->key_cache); 
+
+Memeory_map_weights:
+		Instead of loading the massive model file into RAM all at once, this function maps the binary file directly to the program's address space. It then sets up 			pointers to specific offsets in that file so the model knows exactly where the "knowledge" (weights) for each layer begins.
+		1	Calc Head Size	Divides the total dimension by the number of heads to find the size of a single attention head.	int head_size = p->dim / p->n_heads;
+		2	Map Embeddings	Points the embedding table to the start of the data pointer.	w->token_embedding_table = ptr;
+		3	Map Attn Norms	Offsets the pointer to find the RMSNorm weights for the attention stage.	w->rms_att_weight = ptr;
+		4	Map Q, K, V	Assigns pointers for the Query, Key, and Value projection weights for all layers.	w->wq = ptr; w->wk = ptr; w->wv = ptr;
+		5	Map Output/FFN	Sets pointers for the attention output (Wo) and the three Feed-Forward (W1, W2, W3) weights.	w->wo = ptr; w->w1 = ptr; w->w2 = ptr;
+		6	Skip RoPE Freqs	Skips over legacy data in the file that used to hold pre-calculated rotation values.	ptr += p->seq_len * head_size / 2; // skip
+		7	Shared Weights	If weights are shared, the classifier points back to the embedding table; otherwise, it takes the next slot.	w->wcls = 					shared_weights ? ... : ptr;
+
+read_checkpoint:
+		This function acts as the "loader" for the entire system. It opens the model file, reads the architectural configuration (the "blueprint"), and performs the 			memory-mapping that links the file on disk to the program's memory space.
+
+		1	Open File	Opens the model binary file in read-only mode to begin extraction.	FILE *file = fopen(checkpoint, "rb");
+		2	Read Config	Reads the 'Config' struct from the start of the file to get model dimensions (dim, n_layers, etc.).	fread(config, sizeof(Config), 1, 			file);
+		3	Shared Weights	Determines if the model uses shared weights (common in Llama-2) based on the vocabulary size sign.	int shared_weights = config->				vocab_size > 0 ? 1 : 0;
+		4	Get File Size	Moves the file pointer to the end to calculate the total size of the knowledge base in bytes.	fseek(file, 0, SEEK_END); *file_size = 				ftell(file);
+		5	mmap (Link)	Uses mmap to map the binary file into the data pointer, allowing disk access at RAM-like speeds.	*data = mmap(NULL, *file_size, 			PROT_READ, ...);
+		6	Offset Pointer	Skips the header (the Config data) so the weight pointer starts exactly where the numbers begin.	float* weights_ptr = *data + 			sizeof(Config)/sizeof(float);
+		7	Distribute	Calls memory_map_weights to slice the mapped data into specific layer-by-layer weight tables.	memory_map_weights(weights, config, 			weights_ptr, ...);
+
+build_transformer:
+		This is the "constructor" function that orchestrates the entire setup of the AI. It brings together the blueprint (Config), the knowledge (Weights), and the 		working memory (RunState) into a single unified Transformer structure.
+		
+		1	Read Checkpoint	Calls read_checkpoint to load the config from the file header and memory-map the weights. read_checkpoint(checkpoint_path, &t->config, 			&t->weights, ...);
+		2	Alloc RunState	Calls malloc_run_state to carve out the RAM needed for the "activations" during the forward pass. malloc_run_state(&t->state, &t->			config);
+		3       Free State Calls free_run_state to release the RAM buffers used for activations. free_run_state(&t->state);
+
+free_transformer:
+		This is the "destructor" function. It ensures a clean exit by releasing the memory-mapped file and freeing all allocated buffers, preventing the program from 		"clogging" the system's memory after it finishes.
+
+		1	Unmap Data Safely unmaps the model weights from the program's address space. if (t->data != MAP_FAILED) { munmap(t->data, t->file_size); }
+		2	Close File Closes the file descriptor used to access the model binary. if (t->fd != -1) { close(t->fd); }
+		3	Free State Calls free_run_state to release the RAM buffers used for activations. free_run_state(&t->state);
+
+rmsnorm:
+		Normalizes a vector of numbers so that their values stay within a stable range. This prevents "exploding" values that could crash the math as data flows 		through the layers.
+
+		RTL NOTES: Bottleneck at the sqrt function, maybe use a lookuptable r some improvement. Additionnally we could use an adder tree for the sum of the cycles
+	
+		1	Sum Squares Iterates through the vector to calculate the sum of all values squared. ss += x[j] * x[j];
+		2	Average	Divides the sum by the number of elements to get the mean. ss /= size;
+		3	Smoothing Adds a tiny value (1e-5) to prevent division by zero. ss += 1e-5f;
+		4	Invert Root Calculates 1 divided by the square root of the mean. ss = 1.0f / sqrtf(ss);
+		5	Scale & Output Multiplies the original values by the norm and the learned weights. o[j] = weight[j] * (ss * x[j]);
+
+SoftMax:
+		Turns a list of raw scores (logits) into probabilities that sum up to exactly 1.0. This is how the AI "decides" which word is most likely to come next.
+
+		RTL NOTES: CORDIC ALGORITHM to calculate exponentials using shifts and adds to avoid multipliers, maybe use LUTS for the exp function, additionally we could 			   find the maximum value in a single tree rather than scanning the whole vocabulary in sequence
+
+		1	Find Max Identifies the largest value in the list for numerical stability. if (x[i] > max_val) { max_val = x[i]; }
+		2	Exponentiate Subtracts the max and calculates the 'e' power (exp) for every value. x[i] = expf(x[i] - max_val);
+		3	Sum Exp	Totals up all the exponential results to create a denominator. sum += x[i];
+		4	Normalize Divides every value by the total sum so they all range from 0 to 1. x[i] /= sum;
+
+
+matmul:		This is the most critical function in the entire program. It performs "Matrix Multiplication," which is the core mathematical operation of a neural network. It 		is where the model’s "knowledge" (the weights) is applied to the "current thought" (the activations)
+
+		RTL NOTES:: val+= can be done concurrently in hardware rather than sequential dependencies in C
+		
+		1	Parallel Loop	Uses OpenMP to split the calculation across multiple CPU cores for speed.	#pragma omp parallel for private(i)
+		2	Row Selection	Steps through each row i of the weight matrix.	for (i = 0; i < d; i++) { ... }
+		3	Dot Product	Multiplies each weight in a row by the corresponding value in the input vector x.	val += w[i * n + j] * x[j];
+		4	Accumulation	Sums up all those multiplications into a single total value for that row.	float val = 0.0f;
+		5	Write Result	Saves the final sum into the output vector xout at position i.	xout[i] = val;
+		
+
+Forward:
+
+Phase 1: Input & Embedding
+		1,Tokenization,The user's word is converted into a TokenID (Integer).,tokenizer.bin logic
+		2,Embedding Lookup,"The TokenID is used to grab a vector of 2,048 numbers from the table in DDR4.","memcpy(x, w->token_embedding_table + token*dim, dim*sizeof(float));"
+
+Phase 2: The Transformer Layers (The Brain)
+
+	Stage A: Attention (Context Gathering)
+	
+		3,RMSNorm,Normalizes the input vector so values stay within a stable range.,"rmsnorm(s->xb, x, w->rms_att_weight + l*dim, dim);"
+		4,"Q, K, V Projection","Multiplies the vector by Wq​,Wk​,Wv​ to create Query, Key, and Value vectors.","matmul(s->q, s->xb, w->wq + l*dim*dim, ...);"
+		5,RoPE,"Rotates Q and K vectors to inject ""position"" information.",// loop using cos/sin values
+		6,KV Cache Store,Saves the current K and V vectors into DDR4 memory for future words.,"memcpy(key_cache_row, s->k, kv_dim * sizeof(float));"
+		7,Attention Calc,Compares current Q to all previous Ks; multiplies results by Vs.,for (int t = 0; t <= pos; t++) { ... dot_product ... }
+		8,Output Projection,Multiplies the attention result by Wo​ to finish the stage.,"matmul(s->xb2, s->hb, w->wo + l*dim*dim, ...);"
+		9,Residual Add,Adds the original input x back into the result.,for (int i=0; i<dim; i++) { x[i] += s->xb2[i]; }
+
+	Stage B: Feed-Forward Network (Fact Processing)
+
+		10,RMSNorm,Normalizes the vector again before the FFN stage.,"rmsnorm(s->xb, x, w->rms_ffn_weight + l*dim, dim);"
+		11,Up-Projection,"Multiplies vector by W1​ and W3​ to expand it to a larger ""hidden"" size.","matmul(s->h1, s->xb, w->w1 + l*dim*hidden_dim, ...);"
+		12,SwiGLU,Applies non-linear activation (Silu) to W1​ and multiplies it by W3​.,val *= (1.0f / (1.0f + expf(-val)));
+		13,Down-Projection,"Multiplies the expanded vector by W2​ to return it to size 2,048.","`matmul(s->xb2,"
+
+compare_tokens:	
+		A helper utility used by the sorting algorithm (qsort) to organize tokens. It compares the "score" (probability/frequency) of two different tokens to determine 		which one should come first in a sorted list.
+		1	Cast Pointers	Converts the generic input pointers into TokenIndex pointers so the code can read the token data. TokenIndex* a_it = (TokenIndex*)a; 
+					TokenIndex* b_it = (TokenIndex*)b;
+		2	Compare Scores	Checks if the score of token A is higher or lower than the score of token B.	
+					if (a_it->score > b_it->score) return -1;
+		3	Return Result	Returns -1 (if A is bigger), 1 (if B is bigger), or 0 (if equal) to guide the sorting process.	return 0;
+
+build_tokenizer:
+		This function initializes the Tokenizer by loading the vocabulary and its associated scores from a binary file. It sets up the mapping that allows the model to 		convert human-readable text into "tokens" (integers) and vice-versa
+		1	Set Size	Assigns the vocabulary size from the model configuration to the tokenizer.	t->vocab_size = vocab_size;
+		2	Malloc Tables	Allocates memory for the list of vocabulary strings and their floating-point scores. t->vocab = (char**)malloc(...); 
+					t->vocab_scores = (float*)malloc(...);
+		3	Byte Pieces	Fills a buffer with 256 single-byte strings to handle raw character fallback.	for (int i = 0; i < 256; i++) { ... }
+		4	Open File	Opens the tokenizer.bin file for binary reading.	FILE *file = fopen(tokenizer_path, "rb");
+		5	Read Length	Reads the maximum allowed length for a single token (e.g., 32 characters).	fread(&t->max_token_length, sizeof(int), 1, file);
+		6	Loop Load	Iterates through every token in the vocabulary, reading its score and then its string content.	for (int i = 0; i < vocab_size; i++) 					{ ... }
+		7	Null Terminate	Adds a \0 to the end of every string to ensure it is valid C text.
+
+
+free_tokenizer:
+		Cleans up the memory used by the tokenizer once the program is finished. It ensures that every string in the vocabulary and the score tables are properly 		released back to the system.
+		1	Free Strings	Loops through the entire vocabulary and frees each individual token string.	for (int i = 0; i < t->vocab_size; i++) { free(t->					vocab[i]); }
+		2	Free Vocab List	Frees the main pointer array that held the list of strings.	free(t->vocab)
+		3	Free Scores	Frees the array of floating-point probability scores.	free(t->vocab_scores);
+		4	Free Sorted List	Frees the sorted_vocab buffer used for high-speed lookups during encoding.
+
+decode:
+		Converts a numerical Token ID back into human-readable text. This is the "voice" of the model, turning the math results into characters we can read.
+		
+		1	Grab Piece	Looks up the string corresponding to the current token ID in the vocabulary.	char *piece = t->vocab[token];
+		2	BOS Handling	If this is the very first token, it strips leading whitespace to keep the output clean.	if (prev_token == 128000 && piece[0] == ' ') 					{ piece++; }
+		3	Byte Fallback	If a token represents a raw byte (like <0x0A> for a newline), it converts that code into the actual character.	sscanf(piece, "<0x%					02hhX>", &byte_val);
+		4	Return Text	Returns the final string (or single byte) to be printed to the screen.	return piece;
+
+safe_printf
+		A utility function that prevents the program from printing "garbage" characters to the terminal. It ensures that only printable text or standard whitespace 		(like newlines) is displayed, skipping over raw binary control codes that might crash or mess up the console display.
+
+		1	Null Check	Immediately exits if the string pointer is empty to prevent a program crash.	if (piece == NULL) { return; }
+		2	Length Check	Skips the logic if the string is empty.	if (piece[0] == '\0') { return; }
+		3	Safety Filter	For single characters, it checks if the byte is "printable" or "whitespace" using standard C libraries.	if (!(isprint(byte_val) || 					isspace(byte_val))) { return; }
+		4	Print	Sends the validated text to the standard output.	printf("%s", piece);
+
+encode:
+		The most complex part of the tokenizer. It takes a raw string (like "Hello world") and breaks it down into a sequence of Token IDs that the Transformer can 		understand. It uses a combination of Regex for initial splitting and Byte Pair Encoding (BPE) for merging sub-words.
+
+		RTL NOTES: use CAM Memory to search the list of merges in a single clock cycle.
+
+		1	Lazy Sort	The first time it's called, it sorts the entire vocabulary alphabetically so it can use high-speed binary search later.	qsort(t->					sorted_vocab, ..., compare_tokens);
+		2	Regex Split	Uses regular expressions to split the input text into "chunks" (e.g., words, numbers, or punctuation).	pcre_exec(re_normal, ...);
+		3	UTF-8 Parse	Carefully reads the split chunks byte-by-byte, respecting multi-byte characters (like emojis or special symbols).	if ((*c & 					0xC0) != 0x80) { ... }
+		4	Initial IDs	Converts the small chunks into initial token IDs; if a chunk isn't in the vocab, it falls back to raw byte IDs.	int id = 						str_lookup(str_buffer, ...);
+		5	BPE Merge	The "heart" of the encoder: it repeatedly looks for the best pair of consecutive tokens to merge based on their vocabulary scores.					while (1) { find best_score; merge; }
+		6	Special Tokens	Specifically looks for and handles "special" tokens like `<	end_of_text
+		7	Add BOS/EOS	Optionally adds the "Beginning of String" or "End of String" tokens to mark the boundaries of the text.	if (bos) tokens[(*n_tokens)++] 					= 128000;
+
+str_lookup:	
+		Efficiently searches the model's vocabulary to find the specific ID of a string. This is used during the encoding process to see if a word (or part of a word) 		already exists in the "dictionary".
+
+		1	Create Key	Wraps the search string into a TokenIndex struct to act as the "key" for the search.	TokenIndex tok = { .str = str };
+		2	Binary Search	Uses the standard C bsearch function to find the string in the pre-sorted vocabulary.	bsearch(&tok, sorted_vocab, ...);
+		3	Return ID	If found, it returns the unique integer ID; otherwise, it returns -1.	return res != NULL ? res->id : -1;
+
+sample_argmax:
+		Implements "Greedy" sampling. It simply looks at all the final scores (logits) and picks the single token with the highest probability, with no randomness 		involved.
+
+		1	Initialize	Starts by assuming the first token in the list has the highest probability.	float max_p = probabilities[0];
+		2	Scan	Loops through every single token in the vocabulary (often 32,000+ entries).	for (int i = 1; i < n; i++) { ... }
+		3	Compare	If a higher probability is found, it updates the "winner" index and the max value.	if (probabilities[i] > max_p) { ... }
+		4	Output	Returns the ID of the token that "won" the competition.	return max_i;
+
+sample_mult:
+		Performs standard "Multinomial" sampling. Instead of always picking the #1 choice, it uses a random number (a "coin flip") to pick a token based on its actual 		probability weight.
+
+		1	Cumulative Sum	Adds up the probabilities one by one to create a "Cumulative Distribution Function" (CDF).	cdf += probabilities[i];
+		2	Check Roll	Checks if the random "coin" value (0.0 to 1.0) has fallen within the current total.	if (coin < cdf) { return i; }
+
+sample_topp:	Implements "Nucleus Sampling" (Top-p). Instead of sampling from the entire vocabulary, it only considers the smallest set of most-likely tokens whose 			cumulative probability exceeds the threshold p. This prevents the model from picking extremely low-probability "nonsense" tokens that could make the generation 		go "off the rails".
+
+		RTL NOTES: organizes tokens by probability, we could do a sorting network that sorts concurrently rather than sequentially
+
+		1	Filter Cutoff	Identifies tokens with a probability high enough to be candidates, ignoring the "long tail" of near-zero values.	const float 					cutoff = (1.0f - topp) / (n - 1);
+		2	Sort	Organizes the candidate tokens in descending order so the most likely words are at the top.	qsort(probindex, n0, sizeof(ProbIndex), 				compare);
+		3	Truncate	Adds up probabilities until the sum hits the topp threshold (e.g., 0.9), then ignores everything below that line.	if 						(cumulative_prob > topp) { last_idx = i; break; }
+		4	Sample	Rolls a "random coin" and selects a token from the remaining high-quality pool.	float r = coin * cumulative_prob
+
+build_sampler
+		The constructor for the Sampler. It initializes the settings for how the AI "chooses" its next word, including its creativity level (temperature) and the 		randomness seed.
+
+		1	Set Params	Assigns the temperature, top-p value, and the starting random seed to the Sampler struct.	
+					sampler->temperature = temperature;
+		2	Alloc Buffer	Reserves a small amount of memory for the probindex buffer used during Top-p sorting.	malloc(sampler->vocab_size * 							sizeof(ProbIndex));
+
+sample:
+		This is the high-level manager for word selection. It looks at the current settings and decides whether to use strict logic (Argmax), standard randomness 		(Multinomial), or smart randomness (Top-p).
+
+		1	Greedy Check	If temperature is 0, it skips all randomness and just picks the single best word.	if (sampler->temperature == 0.0f) { ... }
+		2	Scale Temp	Divides the raw scores by the temperature; lower temp makes the model more "focused," higher makes it "wilder".	logits[q] /= sampler->					temperature;
+		3	Softmax	Converts the adjusted scores into a clean probability distribution (0% to 100%).	softmax(logits, sampler->vocab_size);
+		4	Execute	Calls either sample_mult or sample_topp to pick the final token ID.
+
+
+time_in_ms:
+		A utility function used for benchmarking. It retrieves the current system time with high precision (milliseconds), allowing the program to calculate how fast 			the model is generating text (tokens per second).
+
+		1	Clock Get	Accesses the system's real-time clock to get seconds and nanoseconds.	clock_gettime(CLOCK_REALTIME, &time);
+		2	Convert Secs	Converts the seconds portion into milliseconds (seconds * 1000).	time.tv_sec * 1000
+		3	Convert Nano	Converts the nanoseconds portion into milliseconds (nanoseconds / 1,000,000).	time.tv_nsec / 1000000;
+		4	Sum	Adds the two values together to get a single total millisecond count.	return (Total MS);
+
+generate:
+		This is the main execution loop for standard text completion. It takes a prompt, converts it to tokens, and then repeatedly runs the Transformer to predict and 		print one word at a time until the requested number of steps is reached.
+
+		1	Encode Prompt	Converts the user's input string into a sequence of starting tokens.	encode(tokenizer, prompt, 1, 0, ...);
+		2	Forward Pass	Feeds the current token into the Transformer to get the probabilities (logits) for the next word.	float* logits = 						forward(transformer, token, pos);
+		3	Pick Next	If still in the prompt, it uses the next prompt token; otherwise, it asks the Sampler to "choose".	next = sample(sampler, logits);
+		4	Check End	Stops the loop if the model generates a "Beginning of Sentence" (BOS) token, which acts as a separator.	if (next == 1) { break; }
+		5	Decode & Print	Converts the chosen token ID back into text and prints it to the screen.	piece = decode(tokenizer, token, next); 						safe_printf(piece);
+		6	Benchmark	Calculates and prints the final "tokens per second" speed once the loop finishes.	fprintf(stderr, "achieved tok/s: %f\n", ...);
+
+
+chat:
+		This function manages an interactive dialogue between a user and the AI. It handles the formatting of specific "turn-based" templates (like those used in Llama 		3) so the model knows when the user is speaking versus when it should respond as an assistant.
+
+		1	Input Logic	Reads the user's text from the console or command line arguments.	read_stdin("User: ", user_prompt, ...);
+		2	Template Build	Wraps the text in special markers (e.g., `<	start_header_id
+		3	Encode Turn	Converts the newly formatted conversation history into tokens for the Transformer.	encode(tokenizer, rendered_prompt, ...);
+		4	Forward/Sample	Processes the tokens and samples a response one word at a time.	next = sample(sampler, logits);
+		5	Turn Ending	Stops the assistant's turn when the model generates a special "End of Turn" token (128009).	`if (next == 128009
+
+
+main:
+		The entry point of the entire program. It parses command-line flags (like temperature or steps), initializes all the core components (Transformer, Tokenizer, 		Sampler), and kicks off either the generate or chat mode
+	
+		1	Parse Args	Loops through terminal arguments to set variables like temperature or steps.	for (int i = 2; i < argc; i+=2) { ... }
+		2	Initialization	Calls the "build" functions to set up weights, vocabulary, and sampling logic.	build_transformer, build_tokenizer, build_sampler
+		3	Mode Selection	Uses strcmp to decide if the user wants a single response or a back-and-forth chat.	if (strcmp(mode, "generate") == 0) { ... }
+		4	Cleanup	After the user exits, it calls the "free" functions to release all RAM and close files.	free_sampler, free_tokenizer, free_transformer
